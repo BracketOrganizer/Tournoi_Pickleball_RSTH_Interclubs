@@ -352,14 +352,14 @@ function startLiveWatch(){
   unsubLiveWatch = onSnapshot(doc(db,'interclub','status'), (snap)=>{
     if(!snap.exists()) return;
     ST.reg = snap.data().reg || {}; syncRegForm();
-    applyChronoMobileFlag(snap.data()); handleLiveOpenChange(snap.data().liveOpen === true);
+    applyChronoMobileFlag(snap.data()); applyInfoFlag(snap.data()); handleLiveOpenChange(snap.data().liveOpen === true);
   }, (e)=>{ console.warn('startLiveWatch', e); });
   if(!liveWatchIv){
     liveWatchIv = setInterval(async ()=>{
       if (document.hidden) return; // inutile quand l'écran est éteint ou l'onglet masqué
       try {
         const snap = await getDoc(doc(db,'interclub','status'));
-        if(snap.exists()) applyChronoMobileFlag(snap.data()); handleLiveOpenChange(snap.data().liveOpen === true);
+        if(snap.exists()) applyChronoMobileFlag(snap.data()); applyInfoFlag(snap.data()); handleLiveOpenChange(snap.data().liveOpen === true);
       } catch(e){ console.warn('liveWatch poll error:', e); }
     }, 30000);
   }
@@ -374,7 +374,7 @@ document.addEventListener('visibilitychange', async ()=>{
   if(document.visibilityState !== 'visible') return;
   try {
     const snap = await getDoc(doc(db,'interclub','status'));
-    if(snap.exists()) applyChronoMobileFlag(snap.data()); handleLiveOpenChange(snap.data().liveOpen === true);
+    if(snap.exists()) applyChronoMobileFlag(snap.data()); applyInfoFlag(snap.data()); handleLiveOpenChange(snap.data().liveOpen === true);
   } catch(e){ console.warn('resync visibilitychange', e); }
 });
 
@@ -882,6 +882,7 @@ function applyRoleUI(){
   updateFwdBtn();
   updateLiveToggleBtn();
   syncDrawerButtons();
+  updateInfoUI();
   renderTimerPanel();
 }
 function updateStepVisibility(){
@@ -2900,6 +2901,243 @@ function renderTVContent(){
 }
 
 // ══════════════════════════════════════════════════════════
+// INFOS PRATIQUES (itinéraire, plan du complexe…) — page publique
+// Drapeau d'accès : interclub/status.infoOpen (lecture publique, comme liveOpen)
+// Contenu         : interclub/infos { blocs:[{title,text,link,linkLabel,img}] }
+// Règle Firestore requise : interclub/infos -> lecture publique, écriture admin.
+// ══════════════════════════════════════════════════════════
+var INFO_ENABLED = false, INFO_DOC = null, INFO_EDIT = null;
+var INFO_MAX_BLOCS = 8, INFO_MAX_BYTES = 900000;
+
+function applyInfoFlag(d){
+  if(!d) return;
+  INFO_ENABLED = d.infoOpen === true;
+  updateInfoUI();
+}
+function updateInfoUI(){
+  const show = INFO_ENABLED || (typeof isManager === 'function' && isManager());
+  const setD = (id, on, disp)=>{ const el=document.getElementById(id); if(el) el.style.display = on ? (disp||'') : 'none'; };
+  setD('loginInfoBtn', INFO_ENABLED, 'flex');       // écran de connexion : public seulement si autorisé
+  setD('ovInfoLink',   INFO_ENABLED);
+  setD('infoBtn',      show);
+  setD('drawerInfoBtn',show);
+  setD('specInfoBtn',  show);
+  const t = document.getElementById('infoToggleBtn');
+  if(t){
+    t.textContent = INFO_ENABLED ? '🟢 Infos visibles' : '⚪ Infos masquées';
+    t.style.background = INFO_ENABLED ? 'linear-gradient(135deg,#0d3320,#1a5c35)' : 'linear-gradient(135deg,#2a2f3a,#3a4150)';
+    t.style.borderColor = INFO_ENABLED ? '#2a9d5c' : '#6b7385';
+    t.style.color = INFO_ENABLED ? '#5ddc8e' : '#c4cad8';
+  }
+  // Page ouverte par un public alors que l'admin vient de la masquer : on ferme.
+  const pg = document.getElementById('pageI');
+  if(pg && pg.classList.contains('active') && !show) closeInfos();
+}
+window.toggleInfoOpen = async function(){
+  if(!isManager()) return;
+  const nv = !INFO_ENABLED;
+  try {
+    await setDoc(doc(db,'interclub','status'), { infoOpen: nv }, { merge:true });
+    applyInfoFlag({ infoOpen: nv });
+  } catch(e){ alert('Erreur : ' + (e && e.message ? e.message : e)); }
+};
+
+async function loadInfoDoc(){
+  try {
+    const snap = await getDoc(doc(db,'interclub','infos'));
+    INFO_DOC = snap.exists() ? snap.data() : { blocs: [] };
+    return true;
+  } catch(e){ console.warn('loadInfoDoc', e); return false; }
+}
+function infoSafeUrl(u){ u = String(u||'').trim(); return /^https?:\/\//i.test(u) ? u : ''; }
+function infoSafeImg(u){ u = String(u||''); return /^data:image\/(jpeg|png|webp);base64,/i.test(u) ? u : ''; }
+
+window.openInfos = async function(){
+  closeAdminPanel();
+  if(typeof closeMobileMenu === 'function') closeMobileMenu();
+  try {                                    // relire le drapeau : l'admin vient peut-être de le changer
+    const s = await getDoc(doc(db,'interclub','status'));
+    if(s.exists()) applyInfoFlag(s.data());
+  } catch(e){ console.warn('openInfos: relecture drapeau', e); }
+  if(!INFO_ENABLED && !isManager()){
+    showAuthMsg('ℹ️ Les infos pratiques ne sont pas disponibles pour le moment.', 'red');
+    return;
+  }
+  const appScreen = document.getElementById('appScreen');
+  const inApp = appScreen && appScreen.style.display !== 'none';
+  if(!inApp){                              // visiteur depuis l'écran de connexion (même chemin que « Règlement »)
+    USER_ROLE = 'spectator';
+    document.getElementById('loginScreen').style.display = 'none';
+    appScreen.style.display = '';
+    const specNav = document.getElementById('specNav'); if(specNav) specNav.classList.add('visible');
+    const stepNav = document.getElementById('stepNav'); if(stepNav) stepNav.style.display = 'none';
+    applyRoleUI();
+    subscribeToMessages();
+    await startPublicSubscriptions();      // évite le bug « tournoi non programmé » si on passe ensuite au Live
+  }
+  ST.rulesOpen = false;
+  const rb = document.getElementById('ruleBtn'); if(rb) rb.textContent = '📋 Règlement';
+  stopTVCycle(); document.body.classList.remove('tv-mode');
+  document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
+  document.getElementById('pageI').classList.add('active');
+  document.querySelectorAll('.spec-nav-btn').forEach(b=>b.classList.toggle('spec-nav-active', b.id==='specInfoBtn'));
+  ['backBtn','fwdBtn'].forEach(id=>{ const el=document.getElementById(id); if(el) el.style.display='none'; });
+  syncDrawerButtons();
+  window.scrollTo(0,0);
+  await renderInfoPage();
+};
+window.closeInfos = function(){
+  closeInfoLightbox();
+  const pg = document.getElementById('pageI'); if(pg) pg.classList.remove('active');
+  // Visiteur venu uniquement pour les infos, live fermé : retour à l'écran de connexion
+  if(!CURRENT_USER && USER_ROLE === 'spectator' && !ST.liveOpen){ logout(); return; }
+  goTo(isManager() ? ST.page : 4);
+};
+async function renderInfoPage(){
+  const body = document.getElementById('infoPageBody'); if(!body) return;
+  body.innerHTML = '<div class="info info-b">Chargement…</div>';
+  const ok = await loadInfoDoc();
+  if(!ok && !INFO_DOC){ body.innerHTML = '<div class="info info-b">⚠️ Impossible de charger les informations pour le moment. Réessayez dans un instant.</div>'; return; }
+  const blocs = ((INFO_DOC && INFO_DOC.blocs) || []).filter(b=>b && (b.title||b.text||b.link||b.img));
+  let html = '';
+  if(isManager() && !INFO_ENABLED) html += '<div class="info info-b" style="margin-bottom:14px">👑 Aperçu admin : cette page est actuellement <strong>masquée</strong> pour le public (bouton ℹ️ Infos du panneau admin).</div>';
+  if(!blocs.length){ body.innerHTML = html + '<div class="info info-b">Aucune information n\'a encore été publiée.</div>'; return; }
+  html += blocs.map(b=>{
+    const url = infoSafeUrl(b.link), img = infoSafeImg(b.img);
+    return '<div class="card info-bloc">' +
+      (b.title ? '<div class="card-ttl">' + escMsgHTML(b.title) + '</div>' : '') +
+      (b.text ? '<div class="info-text">' + escMsgHTML(b.text).replace(/\n/g,'<br>') + '</div>' : '') +
+      (url ? '<a class="btn btn-g info-link" href="' + escAttr(url) + '" target="_blank" rel="noopener noreferrer">' + escMsgHTML(b.linkLabel || 'Ouvrir le lien') + ' ↗</a>' : '') +
+      (img ? '<img class="info-img" src="' + escAttr(img) + '" alt="' + escAttr(b.title||'Plan') + '" onclick="openInfoLightbox(this.src)"><div class="info-zoom-hint">🔍 Touchez l\'image pour l\'agrandir</div>' : '') +
+      '</div>';
+  }).join('');
+  body.innerHTML = html;
+}
+window.openInfoLightbox = function(src){
+  const lb = document.getElementById('infoLightbox'), im = document.getElementById('infoLightboxImg');
+  if(!lb || !im) return;
+  im.src = src; im.style.maxWidth = '100%'; im.style.width = ''; im.style.cursor = 'zoom-in';
+  lb.style.display = 'block'; lb.scrollTop = 0; lb.scrollLeft = 0;
+};
+window.closeInfoLightbox = function(){
+  const lb = document.getElementById('infoLightbox'); if(lb) lb.style.display = 'none';
+};
+window.toggleInfoZoom = function(){
+  const im = document.getElementById('infoLightboxImg'); if(!im) return;
+  const zoomed = im.style.maxWidth === 'none';
+  im.style.maxWidth = zoomed ? '100%' : 'none';
+  im.style.width    = zoomed ? '' : '220%';
+  im.style.cursor   = zoomed ? 'zoom-in' : 'zoom-out';
+};
+
+// ── Éditeur admin ───────────────────────────────────────
+function infoEdMsg(t, c){ const m = document.getElementById('infoEdMsg'); if(m){ m.textContent = t; m.style.color = c || 'var(--muted)'; } }
+function infoEdUpdateSize(){
+  const el = document.getElementById('infoEdSize'); if(!el || !INFO_EDIT) return;
+  const n = JSON.stringify(INFO_EDIT.blocs).length;
+  el.textContent = 'Taille : ' + Math.round(n/1000) + ' Ko / ' + Math.round(INFO_MAX_BYTES/1000) + ' Ko max';
+  el.style.color = n > INFO_MAX_BYTES ? 'var(--red)' : 'var(--muted)';
+}
+window.loadInfoEditor = async function(){
+  const box = document.getElementById('infoEditor'); if(!box) return;
+  box.textContent = 'Chargement…'; infoEdMsg('');
+  const ok = await loadInfoDoc();
+  const has = ok && INFO_DOC && Array.isArray(INFO_DOC.blocs) && INFO_DOC.blocs.length;
+  const starter = [
+    { title:'🚗 Itinéraire d\'accès', text:'', link:'', linkLabel:'Ouvrir l\'itinéraire', img:'' },
+    { title:'🗺️ Plan du complexe sportif', text:'', link:'', linkLabel:'', img:'' }
+  ];
+  INFO_EDIT = { blocs: JSON.parse(JSON.stringify(has ? INFO_DOC.blocs : starter)) };
+  renderInfoEditor();
+  if(!ok) infoEdMsg('⚠️ Lecture impossible : vérifiez que la règle Firestore pour interclub/infos est en place (lecture publique, écriture admin).', 'var(--red)');
+};
+function renderInfoEditor(){
+  const box = document.getElementById('infoEditor'); if(!box || !INFO_EDIT) return;
+  box.innerHTML = INFO_EDIT.blocs.map((b,i)=>{
+    const img = infoSafeImg(b.img);
+    return '<div class="info-ed-bloc">' +
+      '<div class="info-ed-head"><strong>Bloc ' + (i+1) + '</strong><span style="display:flex;gap:6px">' +
+        '<button class="btn btn-ghost btn-sm" onclick="infoEdMove(' + i + ',-1)" title="Monter">▲</button>' +
+        '<button class="btn btn-ghost btn-sm" onclick="infoEdMove(' + i + ',1)" title="Descendre">▼</button>' +
+        '<button class="btn btn-r btn-sm" onclick="infoEdDel(' + i + ')" title="Supprimer ce bloc">✕</button></span></div>' +
+      '<label>Titre</label><input type="text" maxlength="80" value="' + escAttr(b.title) + '" oninput="infoEdSet(' + i + ',\'title\',this.value)">' +
+      '<label>Texte (adresse, consignes d\'accès, parking, vestiaires…)</label><textarea rows="4" maxlength="4000" oninput="infoEdSet(' + i + ',\'text\',this.value)">' + escMsgHTML(b.text) + '</textarea>' +
+      '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px">' +
+        '<div><label>Lien (Google Maps, Waze…)</label><input type="url" placeholder="https://maps.app.goo.gl/…" value="' + escAttr(b.link) + '" oninput="infoEdSet(' + i + ',\'link\',this.value)"></div>' +
+        '<div><label>Texte du bouton</label><input type="text" maxlength="60" placeholder="Ouvrir l\'itinéraire" value="' + escAttr(b.linkLabel) + '" oninput="infoEdSet(' + i + ',\'linkLabel\',this.value)"></div>' +
+      '</div>' +
+      '<label>Image (plan, photo…)</label>' +
+      (img ? '<img class="info-ed-img" src="' + escAttr(img) + '" alt=""><button class="btn btn-ghost btn-sm" onclick="infoEdImgDel(' + i + ')">🗑 Retirer l\'image</button> ' : '') +
+      '<input type="file" accept="image/*" onchange="infoEdImg(' + i + ',this)">' +
+    '</div>';
+  }).join('') || '<div style="color:var(--muted)">Aucun bloc. Cliquez sur « Ajouter un bloc ».</div>';
+  infoEdUpdateSize();
+}
+window.infoEdSet = function(i, k, v){ if(INFO_EDIT && INFO_EDIT.blocs[i]){ INFO_EDIT.blocs[i][k] = v; infoEdUpdateSize(); } };
+window.infoEdAdd = function(){
+  if(!INFO_EDIT) return;
+  if(INFO_EDIT.blocs.length >= INFO_MAX_BLOCS){ infoEdMsg('❌ ' + INFO_MAX_BLOCS + ' blocs maximum.', 'var(--red)'); return; }
+  INFO_EDIT.blocs.push({ title:'', text:'', link:'', linkLabel:'', img:'' }); renderInfoEditor();
+};
+window.infoEdDel = function(i){
+  if(!INFO_EDIT || !confirm('Supprimer ce bloc ?')) return;
+  INFO_EDIT.blocs.splice(i,1); renderInfoEditor();
+};
+window.infoEdMove = function(i, d){
+  if(!INFO_EDIT) return;
+  const j = i + d; if(j < 0 || j >= INFO_EDIT.blocs.length) return;
+  const t = INFO_EDIT.blocs[i]; INFO_EDIT.blocs[i] = INFO_EDIT.blocs[j]; INFO_EDIT.blocs[j] = t; renderInfoEditor();
+};
+window.infoEdImgDel = function(i){ if(INFO_EDIT && INFO_EDIT.blocs[i]){ INFO_EDIT.blocs[i].img = ''; renderInfoEditor(); } };
+// Redimensionne et compresse l'image (JPEG, ≈ 280 Ko max) : tout tient dans un document Firestore (1 Mo max).
+window.infoEdImg = function(i, input){
+  const f = input.files && input.files[0]; if(!f) return;
+  if(!/^image\//.test(f.type)){ infoEdMsg('❌ Ce fichier n\'est pas une image (JPEG, PNG ou WebP).', 'var(--red)'); input.value=''; return; }
+  const rd = new FileReader();
+  rd.onerror = ()=>infoEdMsg('❌ Lecture du fichier impossible.', 'var(--red)');
+  rd.onload = ()=>{
+    const im = new Image();
+    im.onerror = ()=>infoEdMsg('❌ Image illisible par le navigateur (HEIC ? convertissez-la en JPEG).', 'var(--red)');
+    im.onload = ()=>{
+      const MAX = 1600, LIMIT = 280000;
+      const sc = Math.min(1, MAX / Math.max(im.width, im.height));
+      let w = Math.max(1, Math.round(im.width*sc)), h = Math.max(1, Math.round(im.height*sc)), q = 0.82, data = '';
+      for(let k=0; k<10; k++){
+        const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+        const cx = cv.getContext('2d'); cx.fillStyle = '#fff'; cx.fillRect(0,0,w,h); cx.drawImage(im,0,0,w,h);
+        data = cv.toDataURL('image/jpeg', q);
+        if(data.length <= LIMIT) break;
+        if(q > 0.52) q -= 0.1; else { w = Math.round(w*0.85); h = Math.round(h*0.85); }
+      }
+      INFO_EDIT.blocs[i].img = data; renderInfoEditor();
+      infoEdMsg('✅ Image ajoutée (' + Math.round(data.length/1000) + ' Ko). N\'oubliez pas d\'enregistrer.', 'var(--grn)');
+    };
+    im.src = rd.result;
+  };
+  rd.readAsDataURL(f);
+};
+window.saveInfos = async function(){
+  if(!isManager() || !INFO_EDIT) return;
+  const blocs = INFO_EDIT.blocs.map(b=>({
+    title: String(b.title||'').trim().slice(0,80), text: String(b.text||'').trim().slice(0,4000),
+    link: String(b.link||'').trim(), linkLabel: String(b.linkLabel||'').trim().slice(0,60), img: infoSafeImg(b.img)
+  })).filter(b=>b.title || b.text || b.link || b.img);
+  const bad = blocs.find(b=>b.link && !infoSafeUrl(b.link));
+  if(bad){ infoEdMsg('❌ Un lien doit commencer par https:// (bloc « ' + (bad.title||'sans titre') + ' »).', 'var(--red)'); return; }
+  if(JSON.stringify(blocs).length > INFO_MAX_BYTES){ infoEdMsg('❌ Contenu trop lourd : retirez une image ou réduisez le texte.', 'var(--red)'); return; }
+  try {
+    await setDoc(doc(db,'interclub','infos'), { blocs, updatedAt: serverTimestamp() });
+    INFO_DOC = { blocs };
+    INFO_EDIT = { blocs: JSON.parse(JSON.stringify(blocs.length ? blocs : [])) };
+    renderInfoEditor();
+    infoEdMsg('✅ Enregistré.' + (INFO_ENABLED ? '' : ' La page est encore masquée pour le public : activez le bouton ℹ️ Infos.'), 'var(--grn)');
+  } catch(e){
+    const denied = e && (e.code === 'permission-denied' || /permission/i.test(e.message||''));
+    infoEdMsg('❌ ' + (denied ? 'Refusé par Firestore : ajoutez la règle pour interclub/infos (écriture admin).' : (e && e.message ? e.message : e)), 'var(--red)');
+  }
+};
+
+// ══════════════════════════════════════════════════════════
 // LIVE OPEN CONTROL
 // ══════════════════════════════════════════════════════════
 window.toggleLiveOpen = async function(){
@@ -4399,6 +4637,16 @@ html,body{ height:100%; background:var(--s0); color:var(--ink); font-family:'Exo
 .adm-sub>summary::before{ content:'▸  '; }
 .adm-sub[open]>summary::before{ content:'▾  '; }
 .adm-sub>.adm-body{ padding:2px 12px 12px; }
+/* ── Infos pratiques ── */
+.info-bloc .info-text{ font-size:14px;line-height:1.65;color:var(--ink);word-break:break-word; }
+.info-link{ text-decoration:none;margin-top:12px; }
+.info-img{ display:block;max-width:100%;height:auto;margin-top:12px;border:1px solid var(--bdr);border-radius:10px;cursor:zoom-in;background:#fff; }
+.info-zoom-hint{ font-size:11px;color:var(--muted);margin-top:4px; }
+.info-ed-bloc{ border:1px solid var(--bdr);border-radius:10px;padding:12px;margin-bottom:12px;background:var(--s0); }
+.info-ed-head{ display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px; }
+.info-ed-bloc label{ display:block;font-size:12px;font-weight:700;margin:8px 0 3px; }
+.info-ed-bloc input[type=text],.info-ed-bloc input[type=url],.info-ed-bloc textarea{ width:100%;box-sizing:border-box; }
+.info-ed-img{ max-width:220px;max-height:160px;border:1px solid var(--bdr);border-radius:8px;display:block;margin:6px 0; }
 
 /* ── SPECTATOR NAV ───────────────────────────────────── */
 .spec-nav{ display:none;background:var(--s1);border-bottom:3px solid var(--bdr2);padding:0 8px;overflow-x:auto;white-space:nowrap; }
@@ -4699,6 +4947,7 @@ body.tv-mode .hdr-drawer-overlay{ display:none!important; }
   body{ background:#fff!important;color:#000!important;font-size:11px; }
   .hdr,.steps,.timer-wrap,.rtabs,.btn,.hdr-btn,button{ display:none!important; }
   .page{ display:block!important; }
+  #pageI,#infoLightbox{ display:none!important; }
   .wrap{ padding:8px 4px;max-width:100%; }
   .card{ box-shadow:none!important;border:1px solid #ccc!important;break-inside:avoid; }
   .stbl{ font-size:10px; }
@@ -4743,6 +4992,9 @@ body.tv-mode .hdr-drawer-overlay{ display:none!important; }
           📺 ÉCRAN
         </button>
       </div>
+      <button id="loginInfoBtn" onclick="openInfos()" style="display:none;width:100%;margin-top:8px;padding:13px 6px;background:rgba(255,255,255,.55);border:1.5px solid rgba(60,110,180,.3);border-radius:10px;color:#1a4a7a;font-family:'Oswald',sans-serif;font-size:14px;letter-spacing:.4px;cursor:pointer;text-transform:uppercase;align-items:center;justify-content:center;gap:6px">
+        ℹ️ INFOS PRATIQUES <span style="font-size:11px;text-transform:none;letter-spacing:0;opacity:.8">· accès, plan du complexe…</span>
+      </button>
     </div>
 
     <!-- ══ ZONE STAFF ══ -->
@@ -4785,6 +5037,8 @@ body.tv-mode .hdr-drawer-overlay{ display:none!important; }
     <div style="margin-top:16px;font-size:12px;color:var(--muted)">
       <button onclick="document.getElementById('liveClosedOverlay').style.display='none';openReglement()"
         style="background:none;border:none;color:var(--muted);font-size:12px;text-decoration:underline;cursor:pointer;padding:0 4px">📋 Voir le règlement</button>
+      <button id="ovInfoLink" onclick="document.getElementById('liveClosedOverlay').style.display='none';openInfos()"
+        style="display:none;background:none;border:none;color:var(--muted);font-size:12px;text-decoration:underline;cursor:pointer;padding:0 4px">ℹ️ Infos pratiques</button>
     </div>
   </div>
 </div>
@@ -4800,6 +5054,7 @@ body.tv-mode .hdr-drawer-overlay{ display:none!important; }
   <div class="hdr-user" id="hdrUserName"></div>
   <div class="hdr-r" id="hdrDesktopBtns">
     <button class="hdr-btn" id="ruleBtn" onclick="toggleRules()">📋 Règlement</button>
+    <button class="hdr-btn" id="infoBtn" onclick="openInfos()" style="display:none">ℹ️ Infos</button>
     <button class="hdr-btn" id="liveBtn" data-role="scorer" onclick="goToLive()" style="display:none">📺 Live</button>
     <button class="hdr-btn" id="tvBtn" data-role="scorer" onclick="goTo('TV')" style="display:none">📺 Écran</button>
     <button class="hdr-btn" id="adminBtn" data-role="admin" onclick="toggleAdminPanel()" style="display:none">👑 Admin<span class="hdr-badge" id="adminBtnCount"></span></button>
@@ -4816,6 +5071,7 @@ body.tv-mode .hdr-drawer-overlay{ display:none!important; }
 <div class="hdr-drawer-overlay" id="menuOverlay" onclick="closeMobileMenu()"></div>
 <div class="hdr-drawer" id="mobileDrawer">
   <button class="hdr-drawer-btn" onclick="closeMobileMenu();toggleRules()">📋&nbsp; Règlement</button>
+  <button class="hdr-drawer-btn" id="drawerInfoBtn" onclick="closeMobileMenu();openInfos()" style="display:none">ℹ️&nbsp; Infos pratiques</button>
   <button class="hdr-drawer-btn" id="drawerLiveBtn" data-role="scorer" onclick="closeMobileMenu();goToLive()" style="display:none">📺&nbsp; Live</button>
   <button class="hdr-drawer-btn" id="drawerTvBtn" data-role="scorer" onclick="closeMobileMenu();goTo('TV')" style="display:none">📺&nbsp; Écran</button>
   <button class="hdr-drawer-btn" id="drawerAdminBtn" data-role="admin" onclick="closeMobileMenu();toggleAdminPanel()" style="display:none">👑&nbsp; Admin<span class="hdr-badge" id="drawerAdminBtnCount"></span></button>
@@ -4927,6 +5183,20 @@ body.tv-mode .hdr-drawer-overlay{ display:none!important; }
             <div id="linkClubMsg" style="font-size:13px;min-height:18px"></div>
           </div>
         </details>
+        <details class="adm-sub" id="admInfoSub" ontoggle="if(this.open) loadInfoEditor()">
+          <summary>ℹ️ Infos pratiques : itinéraire, plan du complexe… (page publique)</summary>
+          <div class="adm-body">
+            <div style="font-size:12px;color:var(--muted);margin-bottom:10px;line-height:1.5">Chaque bloc a un titre, un texte, un lien (Google Maps, Waze…) et une image (plan, photo…), tous facultatifs. La page n'est visible depuis l'écran de connexion que si vous l'autorisez avec le bouton <strong>ℹ️ Infos</strong> ci-dessus (en bas du panneau).</div>
+            <div id="infoEditor" style="font-size:13px;color:var(--muted)">Chargement…</div>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:6px">
+              <button class="btn btn-ghost btn-sm" onclick="infoEdAdd()">➕ Ajouter un bloc</button>
+              <button class="btn btn-g btn-sm" onclick="saveInfos()">💾 Enregistrer</button>
+              <button class="btn btn-ghost btn-sm" onclick="openInfos()">👁 Voir la page</button>
+              <span id="infoEdSize" style="font-size:11px;color:var(--muted)"></span>
+            </div>
+            <div id="infoEdMsg" style="font-size:13px;min-height:18px;margin-top:8px"></div>
+          </div>
+        </details>
         <details class="adm-sub">
           <summary>🧹 Nouvelle édition : effacer les inscriptions de l'ancien tournoi</summary>
           <div class="adm-body">
@@ -4979,6 +5249,7 @@ body.tv-mode .hdr-drawer-overlay{ display:none!important; }
       <!-- Live control + outils admin -->
       <div style="grid-column:1/-1;border-top:1px solid var(--bdr);padding-top:16px;display:flex;flex-wrap:wrap;gap:10px;align-items:center">
         <button id="liveToggleBtn" onclick="toggleLiveOpen()" style="padding:8px 20px;border-radius:8px;font-family:'Oswald',sans-serif;font-size:13px;font-weight:700;letter-spacing:.6px;cursor:pointer;text-transform:uppercase;border:1px solid;transition:all .2s">🔴 Live fermé</button>
+        <button id="infoToggleBtn" onclick="toggleInfoOpen()" title="Autoriser ou non l'accès public à la page Infos pratiques" style="padding:8px 20px;border-radius:8px;font-family:'Oswald',sans-serif;font-size:13px;font-weight:700;letter-spacing:.6px;cursor:pointer;text-transform:uppercase;border:1px solid;transition:all .2s">ℹ️ Infos masquées</button>
         <button class="btn btn-ghost btn-sm" onclick="toggleAdminPanel();goTo('TV')">📺 Mode Écran (affichage)</button>
         <button class="btn btn-ghost btn-sm" onclick="newTournament()" data-role="admin">🔄 Nouveau tournoi</button>
         <button class="btn btn-ghost btn-sm" onclick="reloadApp()">🔃 Recharger</button>
@@ -4994,6 +5265,7 @@ body.tv-mode .hdr-drawer-overlay{ display:none!important; }
   <button class="spec-nav-btn" onclick="spectatorGoLive('T')">👥 Équipes</button>
   <button class="spec-nav-btn" data-target="TV" onclick="spectatorGoLive('TV')">📺 Écran</button>
   <button class="spec-nav-btn" onclick="toggleRules()">📋 Règlement</button>
+  <button class="spec-nav-btn" id="specInfoBtn" onclick="openInfos()" style="display:none">ℹ️ Infos</button>
   <button class="spec-nav-btn" onclick="logout()" style="margin-left:auto;color:var(--red)">🔑 Connexion Staff</button>
 </nav>
 
@@ -5354,6 +5626,19 @@ body.tv-mode .hdr-drawer-overlay{ display:none!important; }
   </div>
   <div id="teamsSpecGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:10px"></div>
 </div>
+</div>
+
+<!-- ══ PAGE INFOS PRATIQUES ══ -->
+<div class="page" id="pageI">
+<div class="wrap">
+  <div class="sec-ttl">ℹ️ Infos pratiques</div>
+  <div id="infoPageBody"><div class="info info-b">Chargement…</div></div>
+  <div style="margin-top:16px"><button class="btn btn-ghost" onclick="closeInfos()">← Retour</button></div>
+</div>
+</div>
+<div id="infoLightbox" style="display:none;position:fixed;inset:0;z-index:10000;background:rgba(10,20,40,.93);overflow:auto;-webkit-overflow-scrolling:touch;padding:54px 8px 20px" onclick="closeInfoLightbox()">
+  <button onclick="closeInfoLightbox()" aria-label="Fermer" style="position:fixed;top:10px;right:12px;z-index:2;padding:8px 14px;border-radius:8px;border:1px solid rgba(255,255,255,.4);background:rgba(255,255,255,.15);color:#fff;font-size:15px;cursor:pointer">✕ Fermer</button>
+  <img id="infoLightboxImg" alt="" onclick="event.stopPropagation();toggleInfoZoom()" style="display:block;max-width:100%;height:auto;margin:0 auto;background:#fff;border-radius:6px;cursor:zoom-in">
 </div>
 
 <!-- ══ PAGE RÈGLEMENT ══ -->
